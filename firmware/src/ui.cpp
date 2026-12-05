@@ -6,7 +6,6 @@
 #include <time.h>
 #include <esp_random.h>
 #include <Preferences.h>
-#include "logo.h"
 #include "icons.h"
 #include "hal/board_caps.h"
 #ifdef FEATURE_PICTURE
@@ -75,6 +74,23 @@ struct Layout {
     const lv_font_t* bt_credit_2_font;
 };
 static Layout L = {};
+
+// The ECHO usage screen (init_usage_screen): the creature and the two lines of
+// lettering at the top, two cards, the braille strip and "ECHO" at the foot.
+// Kept apart from Layout because the overlays share Layout's fonts and bar.
+struct UsageGeom {
+    int16_t x, w;            // left edge and width of the cards (and the header, the foot)
+    int16_t top;             // the creature's top edge
+    int16_t cell;            // px a lattice cell of the 20 cell creature
+    int16_t title_ls, sub_ls, label_ls;   // letter spacing of USAGE, ECHO LABDAEMON, CURRENT
+    int16_t card_y, card_h, card_gap;
+    int16_t pad_x, pad_y;    // inside a card
+    int16_t bar_y, bar_h, reset_y;        // inside a card's padding
+    int16_t foot;            // the foot row's distance from the bottom edge
+    int16_t dot, dot_pitch, cell_pitch;   // braille dots
+    const lv_font_t* pct_font;
+};
+static UsageGeom U = {};
 
 // Pick layout values from the active board's pixel dimensions. The two
 // existing boards happen to land on the two breakpoints below; new ports
@@ -185,18 +201,42 @@ static void compute_layout(const BoardCaps& c) {
 
     L.content_w = L.scr_w - 2 * L.margin;
 
-    // "N AGENTS" tag: right end of the session panel's reset row, sitting on the
-    // reset line's baseline. The row has to hold the widest session reset text
-    // (digits are proportional, 4 and 0 are the widest) beside a two-digit count;
-    // only the 480-wide panels manage that, narrower ones go without the tag.
+    // The ECHO usage screen. Every line of lettering is DejaVu Sans Mono (the
+    // firmware's one mono face, 18 and 32 px); the big percent takes the 32.
+    U.pct_font = &font_mono_32;
+    U.title_ls = 8;  U.sub_ls = 4;  U.label_ls = 4;
+    U.pad_x = 16;    U.pad_y = 14;
+    U.bar_y = 48;    U.bar_h = 8;   U.reset_y = 66;
+    U.card_h = 116;
+    U.dot = 4;       U.dot_pitch = 6;  U.cell_pitch = 18;
+    U.cell = 3;      // 60 px creature
+    if (c.height >= 460) {
+        U.x = 30;  U.top = 34;  U.card_y = 120;  U.card_gap = 14;  U.foot = 30;
+    } else if (c.height >= 300) {
+        U.x = 24;  U.top = 26;  U.card_y = 106;  U.card_gap = 12;  U.foot = 24;
+    } else {
+        U.x = 8;   U.top = 6;   U.card_y = 54;   U.card_gap = 6;   U.foot = 6;
+        U.cell = 2;      // 40 px creature
+        U.pct_font = &font_mono_18;
+        U.title_ls = 4;  U.sub_ls = 1;  U.label_ls = 2;
+        U.pad_x = 8;     U.pad_y = 8;
+        U.bar_y = 26;    U.bar_h = 6;   U.reset_y = 38;
+        U.card_h = 76;
+        U.dot = 2;       U.dot_pitch = 3;  U.cell_pitch = 9;
+    }
+    U.w = L.scr_w - 2 * U.x;
+    L.reset_font = &font_mono_18;   // the enterprise lines in the session card share it
+    L.usage_reset_y = U.reset_y;
+
+    // "N AGENTS" tag: right end of the session card's reset row, on the reset
+    // line (same font). The row has to hold the widest session reset text beside
+    // a two-digit count; narrow layouts go without the tag.
     L.agents_font = &font_mono_18;
-    L.agents_y = L.usage_reset_y
-               + (L.reset_font->line_height - L.reset_font->base_line)
-               - (L.agents_font->line_height - L.agents_font->base_line);
+    L.agents_y = U.reset_y;
     lv_point_t reset_sz, tag_sz;
-    lv_text_get_size(&reset_sz, "Resets in 4h 40m", L.reset_font, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    lv_text_get_size(&reset_sz, "Resets in 4h 40m", L.reset_font, 1, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
     lv_text_get_size(&tag_sz, "99 AGENTS", L.agents_font, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
-    if (reset_sz.x + L.panel_pad_x + tag_sz.x > L.content_w - 2 * L.panel_pad_x) {
+    if (reset_sz.x + U.pad_x + tag_sz.x > U.w - 2 * U.pad_x) {
         L.agents_font = nullptr;
     }
 }
@@ -223,7 +263,6 @@ static lv_obj_t* lbl_title;
 static long     clock_base_epoch = 0;
 static uint32_t clock_base_ms = 0;
 static int      clock_fmt = 24;   // 12 or 24, set from the daemon payload
-static int      clock_last_min = -1;   // last rendered minute; avoids redrawing the title every tick
 static lv_obj_t* usage_group;   // the two usage panels — shown when connected
 static lv_obj_t* pair_group;    // pairing hint — shown when disconnected
 static lv_obj_t* bar_session;
@@ -241,11 +280,9 @@ static lv_obj_t* lbl_session_pct_sym = nullptr;  // "%" in smaller font
 static lv_obj_t* lbl_spending_desc = nullptr;     // "of your monthly budget"
 static lv_obj_t* lbl_spending_status = nullptr;   // "Under pace" / "On pace" / "Over pace"
 static lv_obj_t* lbl_agents = nullptr;   // "N AGENTS" tag on the session reset row
-static lv_obj_t* lbl_anim;      // status line: connection state + whimsical idle
 
 // ---- Battery indicator (shared, on top) ----
 static lv_obj_t* battery_img;
-static lv_obj_t* logo_img;
 static lv_image_dsc_t battery_dscs[5];  // empty, low, medium, full, charging
 
 // ---- Agent count on the splash (top-left badge, bare number) ----
@@ -262,71 +299,25 @@ static int       view_state = -1;       // -1 unknown / 0 pair / 1 idle / 2 usag
 static const uint32_t DATA_FRESH_MS = 90000;  // usage counts as "live" within this window (daemon sends ~60s)
 
 // ---- Shared ----
-static lv_image_dsc_t logo_dsc;
 static screen_t current_screen = SCREEN_USAGE;
 static bool     s_ble_connected = false;   // cached BLE connection state
 static uint32_t connected_at_ms = 0;       // when we last entered CONNECTED ("Connected" dwell)
 
-// Animation state
-static uint32_t anim_last_ms = 0;
-static uint8_t anim_spinner_idx = 0;
-static uint8_t anim_phase = 0;
-static uint8_t anim_msg_idx = 0;
-static uint32_t anim_msg_start = 0;
-#define ANIM_MSG_MS     4000
+// The corner creature: frames of "echo idle" painted into a small canvas
+// (splash_paint_frame), advanced on its own holds while the usage screen shows.
+#define ECHO_CREATURE "echo idle"
+static lv_obj_t* echo_canvas = nullptr;
+static uint16_t* echo_buf    = nullptr;
+static int       echo_frame  = 0;
+static int       echo_hold   = 0;
+static uint32_t  echo_frame_ms = 0;
 
-static const char* const spinner_frames[] = {
-    "\xC2\xB7", "\xE2\x9C\xBB", "\xE2\x9C\xBD",
-    "\xE2\x9C\xB6", "\xE2\x9C\xB3", "\xE2\x9C\xA2",
-};
-#define SPINNER_COUNT 6
-#define SPINNER_PHASES (2 * (SPINNER_COUNT - 1))  // 10: ping-pong 0..5..0
-
-static const uint16_t spinner_ms[SPINNER_COUNT] = {
-    260, 130, 130, 130, 130, 260,
-};
-
-static const char* const anim_messages[] = {
-    "Accomplishing", "Elucidating", "Perusing",
-    "Actioning", "Enchanting", "Philosophising",
-    "Actualizing", "Envisioning", "Pondering",
-    "Baking", "Finagling", "Pontificating",
-    "Booping", "Flibbertigibbeting", "Processing",
-    "Brewing", "Forging", "Puttering",
-    "Calculating", "Forming", "Puzzling",
-    "Cerebrating", "Frolicking", "Reticulating",
-    "Channelling", "Generating", "Ruminating",
-    "Churning", "Germinating", "Scheming",
-    "Clauding", "Hatching", "Schlepping",
-    "Coalescing", "Herding", "Shimmying",
-    "Cogitating", "Honking", "Shucking",
-    "Combobulating", "Hustling", "Simmering",
-    "Computing", "Ideating", "Smooshing",
-    "Concocting", "Imagining", "Spelunking",
-    "Conjuring", "Incubating", "Spinning",
-    "Considering", "Inferring", "Stewing",
-    "Contemplating", "Jiving", "Sussing",
-    "Cooking", "Manifesting", "Synthesizing",
-    "Crafting", "Marinating", "Thinking",
-    "Creating", "Meandering", "Tinkering",
-    "Crunching", "Moseying", "Transmuting",
-    "Deciphering", "Mulling", "Unfurling",
-    "Deliberating", "Mustering", "Unravelling",
-    "Determining", "Musing", "Vibing",
-    "Discombobulating", "Noodling", "Wandering",
-    "Divining", "Percolating", "Whirring",
-    "Doing", "Wibbling",
-    "Effecting", "Wizarding",
-    "Working", "Wrangling",
-};
-#define ANIM_MSG_COUNT (sizeof(anim_messages) / sizeof(anim_messages[0]))
-
-static lv_color_t pct_color(float pct) {
-    if (pct >= 80.0f) return COL_RED;
-    if (pct >= 50.0f) return COL_AMBER;
-    return COL_GREEN;
-}
-
+// The braille strip at the foot, the six cells of the echoclub.org line
+// (U+2827 2801 2813 280A 281D 281B): bit n is dot n+1, dots 1 to 3 down the
+// left column, 4 to 6 down the right.
+static const uint8_t BRAILLE_CELLS[] = { 0x27, 0x01, 0x13, 0x0A, 0x1D, 0x1B };
+static lv_style_t braille_dot_style;
+static lv_obj_t* lbl_wait = nullptr;    // the idle view's one line
 static void format_reset_time(int mins, char* buf, size_t len) {
     if (mins < 0) {
         snprintf(buf, len, "---");
@@ -1605,88 +1596,168 @@ static void init_battery_icons(void) {
 }
 
 // ======== Usage Screen ========
+// The ECHO format: the teal creature with USAGE and ECHO LABDAEMON beside it,
+// two cards (Current, Weekly) on a thin dark rim with a teal bar, and the
+// braille strip with ECHO at the foot. Teal is the only colour; everything
+// else is white, grey or near black.
 
-static lv_obj_t* make_usage_panel(lv_obj_t* parent, int y, const char* pill_text,
-                                  lv_obj_t** out_pct, lv_obj_t** out_pill,
+// Spaced uppercase mono lettering.
+static lv_obj_t* make_mono_label(lv_obj_t* parent, const char* text, lv_color_t col, int ls) {
+    lv_obj_t* lbl = lv_label_create(parent);
+    lv_label_set_text(lbl, text);
+    lv_obj_set_style_text_font(lbl, &font_mono_18, 0);
+    lv_obj_set_style_text_color(lbl, col, 0);
+    lv_obj_set_style_text_letter_space(lbl, ls, 0);
+    return lbl;
+}
+
+static lv_obj_t* make_usage_panel(lv_obj_t* parent, int y, const char* label_text,
+                                  lv_obj_t** out_pct, lv_obj_t** out_label,
                                   lv_obj_t** out_bar, lv_obj_t** out_reset) {
-    lv_obj_t* panel = make_panel(parent, L.margin, y, L.content_w, L.usage_panel_h);
+    lv_obj_t* panel = lv_obj_create(parent);
+    lv_obj_set_pos(panel, U.x, y);
+    lv_obj_set_size(panel, U.w, U.card_h);
+    lv_obj_set_style_bg_color(panel, THEME_ECHO_CARD, 0);
+    lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(panel, 0, 0);
+    lv_obj_set_style_border_color(panel, THEME_ECHO_RIM, 0);
+    lv_obj_set_style_border_width(panel, 1, 0);
+    lv_obj_set_style_pad_left(panel, U.pad_x - 1, 0);    // the rim takes the first px
+    lv_obj_set_style_pad_right(panel, U.pad_x - 1, 0);
+    lv_obj_set_style_pad_top(panel, U.pad_y - 1, 0);
+    lv_obj_set_style_pad_bottom(panel, 0, 0);
+    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(panel, LV_OBJ_FLAG_EVENT_BUBBLE);
+    const int inner_w = U.w - 2 * U.pad_x;
 
     *out_pct = lv_label_create(panel);
     lv_label_set_text(*out_pct, "---%");
-    lv_obj_set_style_text_font(*out_pct, L.pct_font, 0);
-    lv_obj_set_style_text_color(*out_pct, COL_TEXT, 0);
+    lv_obj_set_style_text_font(*out_pct, U.pct_font, 0);
+    lv_obj_set_style_text_color(*out_pct, THEME_ECHO_TEXT, 0);
     lv_obj_set_pos(*out_pct, 0, 0);
 
-    *out_pill = make_pill(panel, pill_text);
-    lv_obj_align(*out_pill, LV_ALIGN_TOP_RIGHT, 0, 1);
+    // The label sits on the percent's baseline, at the right edge.
+    const int pct_base = U.pct_font->line_height - U.pct_font->base_line;
+    const int lbl_base = font_mono_18.line_height - font_mono_18.base_line;
+    *out_label = make_mono_label(panel, label_text, THEME_ECHO_DIM, U.label_ls);
+    lv_obj_align(*out_label, LV_ALIGN_TOP_RIGHT, 0, pct_base - lbl_base);
 
-    *out_bar = make_bar(panel, 0, L.usage_bar_y,
-                        L.content_w - 2 * L.panel_pad_x, L.bar_h);
+    lv_obj_t* bar = lv_bar_create(panel);
+    lv_obj_set_pos(bar, 0, U.bar_y);
+    lv_obj_set_size(bar, inner_w, U.bar_h);
+    lv_bar_set_range(bar, 0, 100);
+    lv_bar_set_value(bar, 0, LV_ANIM_OFF);
+    lv_obj_set_style_bg_color(bar, THEME_ECHO_TRACK, LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(bar, 0, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(bar, COL_TEAL, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, LV_PART_INDICATOR);
+    lv_obj_set_style_radius(bar, 0, LV_PART_INDICATOR);
+    *out_bar = bar;
 
-    *out_reset = lv_label_create(panel);
-    lv_label_set_text(*out_reset, "---");
-    lv_obj_set_style_text_font(*out_reset, L.reset_font, 0);
-    lv_obj_set_style_text_color(*out_reset, COL_DIM, 0);
-    lv_obj_set_pos(*out_reset, 0, L.usage_reset_y);
+    *out_reset = make_mono_label(panel, "---", THEME_ECHO_DIM, 1);
+    lv_obj_set_pos(*out_reset, 0, U.reset_y);
 
     return panel;
+}
+
+// The creature and the two lines of lettering, top left.
+static void build_usage_header(lv_obj_t* parent) {
+    const int side = 20 * U.cell;   // "echo idle" is a 20 cell lattice
+    echo_buf = (uint16_t*)malloc((size_t)side * side * 2);
+    if (echo_buf) {
+        echo_hold = splash_paint_frame(ECHO_CREATURE, 0, U.cell, echo_buf);
+        if (echo_hold > 0) {
+            echo_canvas = lv_canvas_create(parent);
+            lv_canvas_set_buffer(echo_canvas, echo_buf, side, side, LV_COLOR_FORMAT_RGB565);
+            lv_obj_set_pos(echo_canvas, U.x, U.top);
+            echo_frame_ms = lv_tick_get();
+        } else {
+            free(echo_buf);       // a table without the creature: the lettering moves left
+            echo_buf = nullptr;
+        }
+    }
+    const int tx = U.x + (echo_canvas ? side + (U.cell > 2 ? 16 : 8) : 0);
+    const int lh = font_mono_18.line_height;
+    const int gap = U.cell > 2 ? 6 : 2;
+    const int ty = U.top + (side - (2 * lh + gap)) / 2;
+
+    lbl_title = make_mono_label(parent, "USAGE", THEME_ECHO_TEXT, U.title_ls);
+    lv_obj_set_pos(lbl_title, tx, ty);
+    lv_obj_t* sub = make_mono_label(parent, "ECHO LABDAEMON", THEME_ECHO_DIM, U.sub_ls);
+    lv_obj_set_pos(sub, tx, ty + lh + gap);
+}
+
+// The braille strip and ECHO, bottom left.
+static void build_usage_foot(lv_obj_t* parent) {
+    lv_style_init(&braille_dot_style);
+    lv_style_set_bg_color(&braille_dot_style, COL_TEAL);
+    lv_style_set_bg_opa(&braille_dot_style, LV_OPA_COVER);
+    lv_style_set_radius(&braille_dot_style, LV_RADIUS_CIRCLE);
+    lv_style_set_border_width(&braille_dot_style, 0);
+    lv_style_set_pad_all(&braille_dot_style, 0);
+
+    const int n = sizeof(BRAILLE_CELLS);
+    const int strip_h = 2 * U.dot_pitch + U.dot;
+    const int y0 = L.scr_h - U.foot - strip_h;
+    for (int c = 0; c < n; c++) {
+        for (int b = 0; b < 6; b++) {
+            if (!(BRAILLE_CELLS[c] & (1 << b))) continue;
+            lv_obj_t* d = lv_obj_create(parent);
+            lv_obj_remove_style_all(d);
+            lv_obj_add_style(d, &braille_dot_style, 0);
+            lv_obj_set_size(d, U.dot, U.dot);
+            lv_obj_set_pos(d, U.x + c * U.cell_pitch + (b / 3) * U.dot_pitch,
+                              y0 + (b % 3) * U.dot_pitch);
+            lv_obj_clear_flag(d, LV_OBJ_FLAG_CLICKABLE);
+        }
+    }
+    // ECHO after the strip, its capitals centred on the dots.
+    lv_obj_t* echo = make_mono_label(parent, "ECHO", COL_TEAL, U.title_ls);
+    const int cap_mid = (font_mono_18.line_height - font_mono_18.base_line) * 3 / 5;
+    lv_obj_set_pos(echo, U.x + n * U.cell_pitch + U.cell_pitch / 2,
+                   y0 + strip_h / 2 - cap_mid);
 }
 
 // Pairing hint — shown when disconnected so the screen isn't empty and the
 // user knows how to (re)pair. Wording matches the 3-second release gesture.
 static void build_pair_group(lv_obj_t* parent) {
     pair_group = lv_obj_create(parent);
-    lv_obj_set_size(pair_group, L.scr_w, L.scr_h - L.content_y);
-    lv_obj_set_pos(pair_group, 0, L.content_y);
+    lv_obj_set_size(pair_group, L.scr_w, L.scr_h - U.card_y);
+    lv_obj_set_pos(pair_group, 0, U.card_y);
     lv_obj_set_style_bg_opa(pair_group, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(pair_group, 0, 0);
     lv_obj_set_style_pad_all(pair_group, 0, 0);
     lv_obj_clear_flag(pair_group, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(pair_group, LV_OBJ_FLAG_EVENT_BUBBLE);
 
-    lv_obj_t* l1 = lv_label_create(pair_group);
-    lv_label_set_text(l1, "To pair");
-    lv_obj_set_style_text_font(l1, L.bt_status_font, 0);
-    lv_obj_set_style_text_color(l1, COL_TEXT, 0);
-    lv_obj_align(l1, LV_ALIGN_TOP_MID, 0, L.pair_y1);
+    lv_obj_t* l1 = make_mono_label(pair_group, "TO PAIR", THEME_ECHO_TEXT, U.title_ls);
+    lv_obj_set_pos(l1, U.x, 0);
 
-    lv_obj_t* l2 = lv_label_create(pair_group);
-    lv_label_set_text(l2, "hold the power button");
-    lv_obj_set_style_text_font(l2, L.bt_device_font, 0);
-    lv_obj_set_style_text_color(l2, COL_DIM, 0);
-    lv_obj_align(l2, LV_ALIGN_TOP_MID, 0, L.pair_y2);
+    lv_obj_t* l2 = make_mono_label(pair_group, "Hold the power button", THEME_ECHO_DIM, 1);
+    lv_obj_set_pos(l2, U.x, font_mono_18.line_height * 2);
 
-    lv_obj_t* l3 = lv_label_create(pair_group);
-    lv_label_set_text(l3, "for 3 seconds, then release");
-    lv_obj_set_style_text_font(l3, L.bt_device_font, 0);
-    lv_obj_set_style_text_color(l3, COL_DIM, 0);
-    lv_obj_align(l3, LV_ALIGN_TOP_MID, 0, L.pair_y3);
+    lv_obj_t* l3 = make_mono_label(pair_group, "for 3 seconds, then release", THEME_ECHO_DIM, 1);
+    lv_obj_set_pos(l3, U.x, font_mono_18.line_height * 3 + 4);
 
     lv_obj_add_flag(pair_group, LV_OBJ_FLAG_HIDDEN);  // ui_update_ble_status decides
 }
 
-// Idle "Zzz" screen — shown when the host is connected but no usage update has
-// landed recently (token expired, daemon down, host asleep…). Full-screen, like
-// the pairing hint, so we never render hours-old numbers as if they were live.
+// Idle screen — shown when the host is connected but no usage update has landed
+// recently (token expired, daemon down, host asleep), so hours-old numbers
+// never pass for live ones.
 static void build_idle_group(lv_obj_t* parent) {
     idle_group = lv_obj_create(parent);
-    lv_obj_set_size(idle_group, L.scr_w, L.scr_h - L.content_y);
-    lv_obj_set_pos(idle_group, 0, L.content_y);
+    lv_obj_set_size(idle_group, L.scr_w, L.scr_h - U.card_y);
+    lv_obj_set_pos(idle_group, 0, U.card_y);
     lv_obj_set_style_bg_opa(idle_group, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(idle_group, 0, 0);
     lv_obj_set_style_pad_all(idle_group, 0, 0);
     lv_obj_clear_flag(idle_group, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(idle_group, LV_OBJ_FLAG_EVENT_BUBBLE);
 
-    // A shrunk-down sleeping creature (reused claudepix "expression sleep" art)
-    // sits between the header and the status line; the animated "Listening…"
-    // status line carries the words, so no extra text is needed here.
-    // Note: the table no longer has "expression sleep", so this returns NULL and
-    // the one mini creature (splash_mini_create) is left to the page. Naming a
-    // live animation here would make the idle screen its owner, and the page
-    // would then have to borrow it and hand it back.
-    lv_obj_t* creature = splash_mini_create(idle_group, "expression sleep", L.idle_px);
-    if (creature) lv_obj_align(creature, LV_ALIGN_CENTER, 0, -20);
+    lbl_wait = make_mono_label(idle_group, "WAITING FOR DATA", THEME_ECHO_DIM, U.label_ls);
+    lv_obj_set_pos(lbl_wait, U.x, 0);
 
     lv_obj_add_flag(idle_group, LV_OBJ_FLAG_HIDDEN);  // update_view_state decides
 }
@@ -1701,15 +1772,9 @@ static void init_usage_screen(lv_obj_t* scr) {
     lv_obj_clear_flag(usage_container, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_event_cb(usage_container, global_click_cb, LV_EVENT_CLICKED, NULL);
 
-    lbl_title = lv_label_create(usage_container);
-    lv_label_set_text(lbl_title, "Usage");
-    lv_obj_set_style_text_font(lbl_title, L.title_font, 0);
-    lv_obj_set_style_text_color(lbl_title, COL_TEXT, 0);
-    // The nudge balances the corner logo on the left; smaller on small
-    // screens where the logo is 40px and the battery icon sits closer.
-    lv_obj_align(lbl_title, LV_ALIGN_TOP_MID, L.title_nudge, L.title_y);
+    build_usage_header(usage_container);
 
-    // Usage panels (shown when connected) live in a transparent full-size group
+    // Usage cards (shown when connected) live in a transparent full-size group
     // so they can be toggled against the pairing hint as one unit.
     usage_group = lv_obj_create(usage_container);
     lv_obj_set_size(usage_group, L.scr_w, L.scr_h);
@@ -1720,7 +1785,7 @@ static void init_usage_screen(lv_obj_t* scr) {
     lv_obj_clear_flag(usage_group, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(usage_group, LV_OBJ_FLAG_EVENT_BUBBLE);
 
-    panel_session = make_usage_panel(usage_group, L.content_y, "Current",
+    panel_session = make_usage_panel(usage_group, U.card_y, "CURRENT",
                      &lbl_session_pct, &lbl_session_label,
                      &bar_session, &lbl_session_reset);
 
@@ -1728,13 +1793,10 @@ static void init_usage_screen(lv_obj_t* scr) {
     lbl_session_pct_sym = lv_label_create(panel_session);
     lv_label_set_text(lbl_session_pct_sym, "%");
     lv_obj_set_style_text_font(lbl_session_pct_sym, L.reset_font, 0);
-    lv_obj_set_style_text_color(lbl_session_pct_sym, COL_TEXT, 0);
+    lv_obj_set_style_text_color(lbl_session_pct_sym, THEME_ECHO_TEXT, 0);
     lv_obj_add_flag(lbl_session_pct_sym, LV_OBJ_FLAG_HIDDEN);
 
-    lbl_spending_desc = lv_label_create(panel_session);
-    lv_label_set_text(lbl_spending_desc, "of your monthly budget");
-    lv_obj_set_style_text_font(lbl_spending_desc, L.reset_font, 0);
-    lv_obj_set_style_text_color(lbl_spending_desc, COL_DIM, 0);
+    lbl_spending_desc = make_mono_label(panel_session, "of your monthly budget", THEME_ECHO_DIM, 1);
     lv_obj_set_pos(lbl_spending_desc, 0, L.usage_reset_y);
     lv_obj_add_flag(lbl_spending_desc, LV_OBJ_FLAG_HIDDEN);
 
@@ -1746,30 +1808,30 @@ static void init_usage_screen(lv_obj_t* scr) {
 
     // Agents tag — hidden until the host reports agents at work (ui_update).
     if (L.agents_font) {
-        lbl_agents = lv_label_create(panel_session);
-        lv_label_set_text(lbl_agents, "");
-        lv_obj_set_style_text_font(lbl_agents, L.agents_font, 0);
-        lv_obj_set_style_text_color(lbl_agents, COL_ACCENT, 0);
+        lbl_agents = make_mono_label(panel_session, "", THEME_ECHO_DIM, 1);
         lv_obj_align(lbl_agents, LV_ALIGN_TOP_RIGHT, 0, L.agents_y);
         lv_obj_add_flag(lbl_agents, LV_OBJ_FLAG_HIDDEN);
     }
 
     panel_weekly = make_usage_panel(usage_group,
-                     L.content_y + L.usage_panel_h + L.usage_panel_gap, "Weekly",
+                     U.card_y + U.card_h + U.card_gap, "WEEKLY",
                      &lbl_weekly_pct, &lbl_weekly_label,
                      &bar_weekly, &lbl_weekly_reset);
-    // Recolor enabled so enterprise period box can color pace and reset separately
-    lv_label_set_recolor(lbl_weekly_reset, true);
 
     build_pair_group(usage_container);
     build_idle_group(usage_container);
+    build_usage_foot(usage_container);
+}
 
-    // Status line — always visible on the usage view. Driven by ui_tick_anim().
-    lbl_anim = lv_label_create(usage_container);
-    lv_label_set_text(lbl_anim, "");
-    lv_obj_set_style_text_font(lbl_anim, L.anim_font, 0);
-    lv_obj_set_style_text_color(lbl_anim, COL_ACCENT, 0);
-    lv_obj_align(lbl_anim, LV_ALIGN_BOTTOM_MID, 0, L.anim_y);
+// The corner creature's next frame when its hold has run out.
+static void echo_creature_tick(void) {
+    if (!echo_canvas || echo_hold <= 0) return;
+    const uint32_t now = lv_tick_get();
+    if (now - echo_frame_ms < (uint32_t)echo_hold) return;
+    echo_frame_ms = now;
+    echo_frame++;
+    echo_hold = splash_paint_frame(ECHO_CREATURE, echo_frame, U.cell, echo_buf);
+    lv_obj_invalidate(echo_canvas);
 }
 
 // ======== Public API ========
@@ -1781,8 +1843,6 @@ void ui_init(void) {
     lv_obj_set_style_bg_color(scr, COL_BG, 0);
     lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
 
-    if (L.small_icons) init_icon_dsc_rgb565a8(&logo_dsc, LOGO_SMALL_WIDTH, LOGO_SMALL_HEIGHT, logo_small_data);
-    else               init_icon_dsc_rgb565a8(&logo_dsc, LOGO_WIDTH, LOGO_HEIGHT, logo_data);
     init_battery_icons();
 
     init_usage_screen(scr);
@@ -1806,10 +1866,6 @@ void ui_init(void) {
         lv_obj_add_flag(splash_badge, LV_OBJ_FLAG_HIDDEN);
     }
 #endif
-
-    logo_img = lv_image_create(scr);
-    lv_image_set_src(logo_img, &logo_dsc);
-    lv_obj_set_pos(logo_img, L.margin, L.logo_y);
 
     battery_img = lv_image_create(scr);
     lv_image_set_src(battery_img, &battery_dscs[0]);
@@ -1836,14 +1892,15 @@ void ui_update(const UsageData* data) {
     last_data_ms = lv_tick_get();   // a valid usage update just landed → dot goes green
     data_received = true;
 
-    if (data->clock_epoch > 0) {    // daemon supplied wall-clock time → drive the title clock
+    // Wall-clock time from the daemon. The ECHO usage screen keeps its USAGE
+    // title, so the clock no longer shows there; it still feeds ui_local_time
+    // (the morning coffee pick).
+    if (data->clock_epoch > 0) {
         clock_base_epoch = data->clock_epoch;
         clock_base_ms = last_data_ms;
         clock_fmt = data->clock_fmt;
-    } else if (clock_base_epoch != 0) {   // clock turned off daemon-side → revert title to "Usage"
+    } else {
         clock_base_epoch = 0;
-        clock_last_min = -1;
-        lv_label_set_text(lbl_title, "Usage");
     }
 
     int s_pct = (int)(data->session_pct + 0.5f);
@@ -1851,15 +1908,15 @@ void ui_update(const UsageData* data) {
     if (data->enterprise) {
         // Spending box: big number-only label + small "%" symbol + desc + pace
         lv_obj_set_style_text_font(lbl_session_pct, L.ent_pct_font, 0);
-        lv_label_set_text(lbl_session_label, "Spending");
+        lv_label_set_text(lbl_session_label, "SPENDING");
         lv_obj_add_flag(lbl_session_reset, LV_OBJ_FLAG_HIDDEN);
         lv_obj_clear_flag(lbl_session_pct_sym, LV_OBJ_FLAG_HIDDEN);
         lv_obj_clear_flag(lbl_spending_desc,   LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(lbl_spending_status,   LV_OBJ_FLAG_HIDDEN);
         if (panel_weekly) lv_obj_clear_flag(panel_weekly, LV_OBJ_FLAG_HIDDEN);
     } else {
-        lv_obj_set_style_text_font(lbl_session_pct, L.pct_font, 0);
-        lv_label_set_text(lbl_session_label, "Current");
+        lv_obj_set_style_text_font(lbl_session_pct, U.pct_font, 0);
+        lv_label_set_text(lbl_session_label, "CURRENT");
         lv_obj_clear_flag(lbl_session_reset, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(lbl_session_pct_sym, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(lbl_spending_desc,   LV_OBJ_FLAG_HIDDEN);
@@ -1869,14 +1926,12 @@ void ui_update(const UsageData* data) {
 
     char buf[48];
 
-    // Pace vars used in both enterprise blocks below
+    // Enterprise pace, in words only (the screen's one colour is the teal bars).
     const char* pace_text = "Under pace";
-    lv_color_t  pace_color = COL_GREEN;
-    const char* pace_hex   = "788c5d";   // matches THEME_GREEN
     if (data->session_pct > (float)data->time_pct + 15.0f) {
-        pace_text = "Over pace";  pace_color = COL_RED;   pace_hex = "c0392b";
+        pace_text = "Over pace";
     } else if (data->session_pct > (float)data->time_pct - 15.0f) {
-        pace_text = "On pace";    pace_color = COL_AMBER; pace_hex = "d97757";
+        pace_text = "On pace";
     }
 
     if (data->enterprise) {
@@ -1890,25 +1945,19 @@ void ui_update(const UsageData* data) {
     }
 
     lv_bar_set_value(bar_session, s_pct, LV_ANIM_ON);
-    lv_obj_set_style_bg_color(bar_session, pct_color(data->session_pct), LV_PART_INDICATOR);
 
     if (data->enterprise) {
-        // Period box: time % + dynamic pace color + "Resets <date>" label
-        lv_label_set_text(lbl_weekly_label, "Period");
+        // Period box: time % + pace + "Resets <date>" label
+        lv_label_set_text(lbl_weekly_label, "PERIOD");
         lv_label_set_text_fmt(lbl_weekly_pct, "%d%%", data->time_pct);
         lv_bar_set_value(bar_weekly, data->time_pct, LV_ANIM_ON);
-        lv_color_t bar_pace = (data->session_pct <= (float)data->time_pct) ? COL_GREEN :
-                              (data->session_pct <= (float)data->time_pct + 15.0f) ? COL_AMBER :
-                              COL_RED;
-        lv_obj_set_style_bg_color(bar_weekly, bar_pace, LV_PART_INDICATOR);
-        snprintf(buf, sizeof(buf), "#%s %s# - #faf9f5 Resets %s#",
-                 pace_hex, pace_text, data->reset_date);
+        snprintf(buf, sizeof(buf), "%s - Resets %s", pace_text, data->reset_date);
         lv_label_set_text(lbl_weekly_reset, buf);
     } else {
         int w_pct = (int)(data->weekly_pct + 0.5f);
+        lv_label_set_text(lbl_weekly_label, "WEEKLY");
         lv_label_set_text_fmt(lbl_weekly_pct, "%d%%", w_pct);
         lv_bar_set_value(bar_weekly, w_pct, LV_ANIM_ON);
-        lv_obj_set_style_bg_color(bar_weekly, pct_color(data->weekly_pct), LV_PART_INDICATOR);
         format_reset_time(data->weekly_reset_mins, buf, sizeof(buf));
         lv_label_set_text(lbl_weekly_reset, buf);
     }
@@ -1935,10 +1984,9 @@ void ui_update(const UsageData* data) {
     }
 }
 
-// Pick the usage-view sub-screen: pairing hint (BLE down), the idle "Zzz" screen
-// (connected but data has gone stale), or the live usage panels. Only re-lays-out
-// on an actual change. The animated status line stays visible everywhere — it
-// reads "Listening…" on the idle screen, keeping it alive rather than frozen.
+// Pick the usage-view sub-screen: pairing hint (BLE down), the idle screen
+// (connected but data has gone stale), or the live usage cards. Only re-lays-out
+// on an actual change. The header and the braille foot stay in every one.
 static void update_view_state(void) {
     if (!usage_group || !pair_group || !idle_group) return;
     int v;
@@ -1985,62 +2033,8 @@ void ui_tick_anim(void) {
 
     if (current_screen != SCREEN_USAGE) return;
     update_view_state();
-    // The sleeping creature on the idle screen, were it there (build_idle_group).
-    // Not while a page is up: the one mini creature is then the page's, ticked
-    // above only while nothing covers it.
-    if (view_state == 1 && !ui_page_visible()) splash_mini_tick();
-
-    uint32_t now = lv_tick_get();
-
-    // Title clock: once the daemon has sent wall-clock time, replace "Usage" with
-    // the live time, advanced locally so it ticks every minute between payloads.
-    if (clock_base_epoch > 0) {
-        time_t cur = (time_t)(clock_base_epoch + (now - clock_base_ms) / 1000);
-        struct tm tmv;
-        gmtime_r(&cur, &tmv);   // epoch is already local wall-clock → gmtime keeps it as-is
-        if (tmv.tm_min != clock_last_min) {   // only rewrite the title when the minute changes
-            clock_last_min = tmv.tm_min;
-            char tbuf[12];
-            if (clock_fmt == 12) {
-                int h12 = tmv.tm_hour % 12;
-                if (h12 == 0) h12 = 12;
-                snprintf(tbuf, sizeof(tbuf), "%d:%02d %s", h12, tmv.tm_min,
-                         tmv.tm_hour < 12 ? "AM" : "PM");
-            } else {
-                snprintf(tbuf, sizeof(tbuf), "%02d:%02d", tmv.tm_hour, tmv.tm_min);
-            }
-            lv_label_set_text(lbl_title, tbuf);
-        }
-    }
-
-    if (now - anim_msg_start >= ANIM_MSG_MS) {
-        anim_msg_idx = (anim_msg_idx + 1) % ANIM_MSG_COUNT;
-        anim_msg_start = now;
-    }
-
-    if (now - anim_last_ms < spinner_ms[anim_spinner_idx]) return;
-    anim_last_ms = now;
-    anim_phase = (anim_phase + 1) % SPINNER_PHASES;
-    anim_spinner_idx = (anim_phase < SPINNER_COUNT) ? anim_phase
-                                                    : (SPINNER_PHASES - anim_phase);
-
-    // Status text by priority. Whimsical messages only when connected & settled.
-    const char* text;
-    if (!s_ble_connected) {
-        text = "Waiting";              // advertising / waiting for a host connection
-    } else if (view_state == 1) {      // idle — alternate so it reads as alive AND data-less
-        text = (anim_msg_idx & 1) ? "No data" : "Listening";
-    } else if (now - connected_at_ms < 5000) {
-        text = "Connected";
-    } else {
-        text = anim_messages[anim_msg_idx];
-    }
-
-    // All states share the whimsical style: "<glyph> <Title-case word>…"
-    static char buf[80];
-    snprintf(buf, sizeof(buf), "%s %s\xE2\x80\xA6",
-             spinner_frames[anim_spinner_idx], text);
-    lv_label_set_text(lbl_anim, buf);
+    // The corner creature moves only while nothing covers the usage screen.
+    if (!ui_page_visible() && !ui_notify_visible() && !ui_approve_visible()) echo_creature_tick();
 }
 
 bool ui_local_time(int* hour, int* yday) {
@@ -2079,11 +2073,6 @@ void ui_show_screen(screen_t screen) {
         break;
     case SCREEN_USAGE:   lv_obj_clear_flag(usage_container, LV_OBJ_FLAG_HIDDEN); break;
     default: break;
-    }
-
-    if (logo_img) {
-        if (screen == SCREEN_SPLASH) lv_obj_add_flag(logo_img, LV_OBJ_FLAG_HIDDEN);
-        else                          lv_obj_clear_flag(logo_img, LV_OBJ_FLAG_HIDDEN);
     }
 
     if (screen != SCREEN_SPLASH) prev_non_splash_screen = screen;

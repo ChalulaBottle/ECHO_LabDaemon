@@ -90,3 +90,9 @@ void splash_mini_tick(void);
 // True when this board's table has an animation of that name (the lookup the
 // mini creature uses), without pointing anything at it.
 bool splash_anim_known(const char *anim_name);
+// Paint frame `frame` (taken modulo the frame count) of the named animation
+// into `buf`, RGB565, at `cell` px a lattice cell: a square of size * cell px a
+// side (20 cells for the 20 lattice). Returns that frame's hold in ms, or 0 for
+// an unknown name. For small fixed pictures outside the splash (the usage
+// screen's corner creature); it does not touch the mini creature.
+int splash_paint_frame(const char *anim_name, int frame, int cell, uint16_t *buf);

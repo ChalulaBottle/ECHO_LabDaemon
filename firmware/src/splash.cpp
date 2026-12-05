@@ -586,6 +586,26 @@ bool splash_anim_known(const char *anim_name) {
     return anim_named(anim_name) != NULL;
 }
 
+int splash_paint_frame(const char *anim_name, int frame, int cell, uint16_t *buf) {
+    const splash_anim_def_t *a = anim_named(anim_name);
+    if (!a || !buf || cell < 1 || a->frame_count == 0) return 0;
+    const int s = anim_size(a);
+    const int w = s * cell;
+    const uint16_t f = (uint16_t)((unsigned)frame % a->frame_count);
+    const uint8_t *cells = anim_cells(a, f);
+    for (int gy = 0; gy < s; gy++) {
+        uint16_t *dst = &buf[gy * cell * w];
+        uint16_t *p = dst;
+        for (int gx = 0; gx < s; gx++) {
+            const uint16_t color = cell_color(a->palette, cells[gy * s + gx]);
+            for (int i = 0; i < cell; i++) *p++ = color;
+        }
+        for (int dy = 1; dy < cell; dy++) memcpy(dst + dy * w, dst, (size_t)w * 2);
+    }
+    const int hold = a->holds ? a->holds[f] : 500;
+    return hold > 0 ? hold : 1;
+}
+
 // The canvas at the edge the animation needs at mini_px, every cell painted;
 // the buffer was made for the largest one at mini_cap, so it always fits.
 static void mini_fit(void) {

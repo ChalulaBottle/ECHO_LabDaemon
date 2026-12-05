@@ -14,3 +14,11 @@
 #define THEME_BAR_BG   lv_color_hex(0x2a2a28)   // unfilled bar track
 #define THEME_TEAL     lv_color_hex(0x35e0c0)   // ECHO accent: the music card's touch transport labels
 #define THEME_PRESSED  lv_color_hex(0x3d3d3a)   // a touch button while a finger is on it
+
+// The ECHO usage screen (ui.cpp init_usage_screen): cards, their rim, the bar
+// track, and the text pair. The one accent is THEME_TEAL.
+#define THEME_ECHO_CARD   lv_color_hex(0x06090b)
+#define THEME_ECHO_RIM    lv_color_hex(0x1f2a2d)
+#define THEME_ECHO_TRACK  lv_color_hex(0x11191b)
+#define THEME_ECHO_TEXT   lv_color_hex(0xe4e8ea)
+#define THEME_ECHO_DIM    lv_color_hex(0x8a969b)
