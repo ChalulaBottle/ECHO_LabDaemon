@@ -9,8 +9,8 @@ same (current percent, current reset, weekly percent, weekly reset).
 ## RESUME STATE
 
 - **Status:** BUILT, NOT FLASHED (2026-12-04). lcd_4 builds: Flash 8,224,639 of 8,257,536 bytes (99.6 percent,
-  32,897 left; before the change 9,365 left, the Clawd logo arrays and the spinner words are gone), RAM 125,060.
-  amoled_216 (same large layout) builds: Flash 3,293,983 of 3,342,336 (98.6 percent). Nothing flashed.
+  32,897 left; the plans give 9,365 left for the flashed build, not rebuilt here; the Clawd logo arrays and the spinner words are gone), RAM 125,060.
+  amoled_216 (same large layout) builds: Flash 3,293,983 of 3,342,336 (98.6 percent). waveshare_amoled_216_c6 (the second board) was not built. Nothing flashed. Flash from this worktree, not the main checkout (still on release/increment-4, the old screen).
 - **Exact next action:** plug the 4 inch board in and flash it (command below), then `stats` on serial and
   the device capture.
 - **What changed on screen:** the orange Clawd icon is gone; the teal "echo idle" creature (20 cell lattice at
@@ -42,7 +42,7 @@ same (current percent, current reset, weekly percent, weekly reset).
   (put the real port in place of COM11).
   If the upload does not take, hold BOOT while plugging in USB (download mode) and run it again. NVS keeps its
   place in max_app_8MB, so the Bluetooth bond and brightness survive; no re-pair expected.
-- **Verification:** serial 115200, `stats` toggles to the usage screen; check the teal creature top left,
+- **Verification:** serial 115200, `stats` toggles to the usage screen (the cards show only while the BLE link is up and the tray is sending usage; otherwise TO PAIR or WAITING FOR DATA, so run the tray for the capture); check the teal creature top left,
   "USAGE" and "ECHO LABDAEMON", two cards with teal bars, the braille strip and "ECHO" at the foot, no orange.
   Capture with the serial `screenshot` command into `docs/media/lcd4/usage-echo-device.png`.
 - **Render:** the project has no PC renderer (every `*-device.png` is a capture from the board over serial),
